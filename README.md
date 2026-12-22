@@ -125,7 +125,16 @@ Frontend plugins register transcript filters and main-pane renderers through `fr
 
 ### Live Transcriber (`/`)
 
-Captures system audio in real time, transcribes Spanish with Whisper, saves transcript JSONL entries, and broadcasts transcript events to the React UI.
+Captures system audio in real time, transcribes it with Whisper (Spanish by default), saves transcript JSONL entries, and broadcasts transcript events to the React UI.
+
+The bar at the top of the page selects the system-audio device, the mic to record
+(or **Off**), and the language. A change applies to the running session, which keeps
+recording to the same files, and lasts until the app exits; the launcher options set
+the starting values. Devices connected after launch are listed once the app restarts.
+
+The page warns when no system audio has arrived for 15 seconds. That usually means the
+Mac's output, or the call app's own speaker setting, does not feed the capture device.
+See [BlackHole on macOS](#blackhole-on-macos).
 
 ### Transcript History (`/history`)
 

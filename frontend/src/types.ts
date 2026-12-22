@@ -13,5 +13,21 @@ export interface TranscriptMessage {
   event: TranscriptEvent
 }
 
+export interface StatusMessage {
+  type: "status"
+  system_silent: boolean
+}
+
+export interface Settings {
+  devices: { id: number; name: string }[]
+  system: number
+  mic: number | null
+  language: string
+  languages: string[]
+  system_silent: boolean
+}
+
+export type SettingsChange = Partial<Pick<Settings, "system" | "mic" | "language">>
+
 export type TranscriptFilter = (event: TranscriptEvent) => TranscriptEvent
 export type MainPaneRenderer = (events: TranscriptEvent[]) => ReactNode

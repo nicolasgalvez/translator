@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from language import LanguageOption
 from session_processor import SessionProcessor
 from transcription.base import Segment
 
@@ -24,8 +25,10 @@ class FakeBackend:  # pylint: disable=too-few-public-methods
         self.per_call_segments = list(per_call_segments)
         self.error = error
         self.audio = None
+        self.language = None
 
-    def transcribe(self, audio, **_kwargs):
+    def transcribe(self, audio, *, language=None, **_kwargs):
+        self.language = language
         if self.error:
             raise self.error
         self.audio = audio
@@ -48,7 +51,7 @@ class SessionProcessorTests(unittest.TestCase):
         self.dir = Path(self.enterContext(tmp))
 
     def processor(self, backend):
-        return SessionProcessor(backend, self.dir, language="es",
+        return SessionProcessor(backend, self.dir, language=LanguageOption("es"),
                                 context={}, active_stem=ACTIVE)
 
     def wait(self, processor, stem=STEM):
@@ -107,6 +110,16 @@ class SessionProcessorTests(unittest.TestCase):
             [(e["metadata"]["source"], e["text"]) for e in entries],
             [("system", "¿Cómo estás?"), ("mic", "Muy bien."), ("system", "¿Y tú?")],
         )
+
+    def test_a_language_changed_after_startup_is_used(self):
+        write_wav(self.dir / f"{STEM}.wav", 0.5)
+        backend, language = FakeBackend(), LanguageOption("es")
+        processor = SessionProcessor(backend, self.dir, language=language,
+                                     context={}, active_stem=ACTIVE)
+        language.select("en")
+        processor.start(STEM)
+        self.wait(processor)
+        self.assertEqual(backend.language, "en")
 
     def test_no_speech_still_marks_the_session_processed(self):
         write_wav(self.dir / f"{STEM}.wav", 0.5)

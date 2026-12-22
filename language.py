@@ -57,6 +57,10 @@ class LanguageOption:
     def __str__(self) -> str:
         return self.AUTO if self.is_auto else str(self.code)
 
+    def select(self, raw: str) -> None:
+        """Change the language. Raises ValueError, changing nothing, if it is invalid."""
+        self._value = self._validated(raw, source="selection")
+
     @classmethod
     def _validated(cls, value: str, source: str) -> str:
         candidate = (value or "").strip().lower()

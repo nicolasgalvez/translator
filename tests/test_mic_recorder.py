@@ -19,6 +19,7 @@ DEVICES = [
 class FakeStream:
     def __init__(self, callback, **_kwargs):
         self.callback = callback
+        self.closed = False
 
     def start(self):
         pass
@@ -27,7 +28,7 @@ class FakeStream:
         pass
 
     def close(self):
-        pass
+        self.closed = True
 
 
 class FakeSoundDevice:
@@ -79,16 +80,19 @@ class FromEnvTests(unittest.TestCase):
 
     def test_unset_or_blank_means_no_recording(self):
         for environ in [{}, {"TRANSLATOR_MIC": ""}, {"TRANSLATOR_MIC": "  "}]:
-            with self.subTest(environ=environ):
-                self.assertIsNone(
-                    MicRecorder.from_env(environ, Path("unused.wav"), sd=FakeSoundDevice())
-                )
+            with self.subTest(environ=environ), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.mic.wav"
+                recorder = MicRecorder.from_env(environ, path, sd=FakeSoundDevice())
+                recorder.start()
+                recorder.stop()
+                self.assertIsNone(recorder.device_index)
+                self.assertFalse(path.exists())
 
     def test_set_builds_a_recorder(self):
         recorder = MicRecorder.from_env(
             {"TRANSLATOR_MIC": "default"}, Path("unused.wav"), sd=FakeSoundDevice()
         )
-        self.assertIsNotNone(recorder)
+        self.assertEqual(recorder.device_index, 2)
 
 
 class RecordingTests(unittest.TestCase):
@@ -110,6 +114,70 @@ class RecordingTests(unittest.TestCase):
                 self.assertEqual(wav.getnframes(), 960)
                 samples = np.frombuffer(wav.readframes(960), dtype=np.int16)
             self.assertTrue(np.all(samples == int(0.5 * 32767)))
+
+
+class SelectTests(unittest.TestCase):
+    """Changing the mic mid-session must keep its WAV in step with the system audio."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.path = Path(self.enterContext(tmp)) / "session.mic.wav"
+        self.now = 0.0
+        self.sd = FakeSoundDevice()
+
+    def recorder(self, device):
+        recorder = MicRecorder(device, self.path, sample_rate=1000, sd=self.sd,
+                               clock=lambda: self.now)
+        self.addCleanup(recorder.stop)
+        recorder.start()
+        return recorder
+
+    def say(self, level, frames):
+        self.sd.stream.callback(np.full((frames, 1), level, dtype=np.float32), frames, None, None)
+
+    def samples(self):
+        with wave.open(str(self.path), "rb") as wav:
+            return np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+
+    def test_turning_the_mic_on_late_pads_from_the_session_start(self):
+        recorder = self.recorder(None)
+        self.now = 3.0
+        recorder.select(2)
+        self.say(0.5, 100)
+        recorder.stop()
+        samples = self.samples()
+        self.assertEqual(len(samples), 3100)
+        self.assertFalse(samples[:3000].any())
+        self.assertTrue(samples[3000:].all())
+
+    def test_time_spent_off_is_silence_and_earlier_audio_is_kept(self):
+        recorder = self.recorder("default")
+        self.say(0.5, 1000)
+        self.now = 1.0
+        recorder.select(None)
+        self.assertIsNone(recorder.device_index)
+        self.now = 4.0
+        recorder.select(0)
+        self.say(0.5, 100)
+        recorder.stop()
+        samples = self.samples()
+        self.assertEqual(len(samples), 4100)
+        self.assertTrue(samples[:1000].all())
+        self.assertFalse(samples[1000:4000].any())
+
+    def test_a_mic_that_will_not_open_leaves_the_current_one_recording(self):
+        recorder = self.recorder("default")
+        stream = self.sd.stream
+
+        def refuse(**_kwargs):
+            raise RuntimeError("busy")
+
+        self.sd.InputStream = refuse  # pylint: disable=invalid-name
+        for index in [0, 1, 99]:
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                recorder.select(index)
+        self.assertEqual(recorder.device_index, 2)
+        self.assertFalse(stream.closed)
 
 
 if __name__ == "__main__":
