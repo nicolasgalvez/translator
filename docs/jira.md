@@ -5,13 +5,8 @@
 - **Board:** https://procyoncreative.atlassian.net/jira/software/c/projects/TRAN/boards
 - **REST API base:** https://procyoncreative.atlassian.net/rest/api/3
 
-## MCP Server
-- **Server:** `procyon_atlassian` (Streamable HTTP) — registered in `.mcp.json`
-- **URL:** `https://mcp.atlassian.com/v1/mcp`
-- Tools are available as `mcp__procyon_atlassian__*` once Claude Code re-loads the project.
-
 ## Auth
-- **Email:** set as the `JIRA_EMAIL` repo secret and used by MCP
+- **Email:** set as the `JIRA_EMAIL` repo secret
 - **API token:** generate at https://id.atlassian.com/manage-profile/security/api-tokens
 - The token is required as the `JIRA_API_TOKEN` repo secret. Do not commit it. For local scripts, source it from `.env` (which is gitignored).
 

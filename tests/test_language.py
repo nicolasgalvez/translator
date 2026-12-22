@@ -70,5 +70,20 @@ class UnknownCodeIsRejectedTests(unittest.TestCase):
             LanguageOption("", default="nope")
 
 
+class SelectTests(unittest.TestCase):
+
+    def test_select_replaces_the_language(self):
+        option = LanguageOption("es")
+        option.select("EN")
+        self.assertEqual(option.code, "en")
+
+    def test_a_rejected_selection_keeps_the_current_language(self):
+        option = LanguageOption("es")
+        for raw in ["klingon", ""]:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                option.select(raw)
+        self.assertEqual(option.code, "es")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import resample_poly
 
+from language import LanguageOption
 from transcript_events import process_transcript_text
 
 
@@ -30,7 +31,7 @@ class SessionProcessor:
     # Who each recording carries: system audio is the far end of the call, the mic is you.
     SOURCE_LABELS = {"system": "Remote", "mic": "You"}
 
-    def __init__(self, backend, transcripts_dir: Path, *, language: str | None,
+    def __init__(self, backend, transcripts_dir: Path, *, language: LanguageOption,
                  context: dict, active_stem: str) -> None:
         self._backend = backend
         self._dir = Path(transcripts_dir)
@@ -71,6 +72,7 @@ class SessionProcessor:
         # Written beside the final file and renamed at the end, so a failure
         # leaves no partial transcript and the session stays processable.
         partial = final.with_suffix(".jsonl.part")
+        language = self._language.code  # one language for both sources, even if it changes
         try:
             # Each source is transcribed on its own, then merged by start time so
             # the transcript reads as the conversation happened.
@@ -78,7 +80,7 @@ class SessionProcessor:
             for source, path in self._sources(stem):
                 self._update(stem, message=f"Transcribing {source} audio...")
                 segments, _ = self._backend.transcribe(
-                    self._load_16k(path), language=self._language,
+                    self._load_16k(path), language=language,
                     beam_size=5, vad_filter=True,
                 )
                 timeline += [(seg.start, source, seg.text) for seg in segments]

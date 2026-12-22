@@ -12,7 +12,6 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
 from scipy.signal import resample_poly
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
@@ -22,7 +21,9 @@ from starlette.requests import Request
 
 from language import LanguageOption
 from mic_recorder import MicRecorder
+from session_controls import SessionControls
 from session_processor import SessionProcessor
+from system_capture import SystemCapture
 from plugin_loader import load_plugins
 from transcript_events import process_transcript_text, queue_transcript_render_event
 from transcription import get_backend
@@ -56,29 +57,30 @@ async def lifespan(_app: FastAPI):
     loaded_plugins = load_plugins()
     if loaded_plugins:
         print(f"Loaded plugins: {', '.join(loaded_plugins)}", flush=True)
-    # Capture thread: records audio continuously via sd.rec()
-    threading.Thread(target=audio_capture_loop, daemon=True).start()
+    # Capture thread: records system audio continuously
+    system_capture.open()
+    threading.Thread(target=system_capture.run, daemon=True).start()
+    print(f"Capturing system audio: {system_capture.device_name}", flush=True)
     # Processing thread: transcribes chunks from the queue
     if RECORD_ONLY:
         print("Record-only mode: live transcription is off", flush=True)
     else:
         threading.Thread(target=audio_process_loop, daemon=True).start()
-    broadcast = asyncio.create_task(broadcast_loop())
-    if mic_recorder:
-        mic_recorder.start()
+    broadcaster = asyncio.create_task(broadcast_loop())
+    mic_recorder.start()
+    if mic_recorder.device_name:
         print(f"Recording mic: {mic_recorder.device_name} -> {mic_recorder.path}", flush=True)
 
     yield
 
-    if mic_recorder:
-        mic_recorder.stop()
+    mic_recorder.stop()
 
     # The two threads are daemons and die with the process. The broadcast task
     # is ours, and an un-cancelled task makes shutdown hang waiting on a loop
     # that never returns, so cancel it explicitly rather than relying on exit.
-    broadcast.cancel()
+    broadcaster.cancel()
     try:
-        await broadcast
+        await broadcaster
     except asyncio.CancelledError:
         pass
 
@@ -101,23 +103,11 @@ caption_jobs: dict[str, dict] = {}
 
 # Audio config
 SAMPLE_RATE = 48000
-CAPTURE_CHUNK = 0.25  # seconds per capture read (small for responsive silence detection)
 SILENCE_THRESHOLD = 0.0005
 MAX_UTTERANCE = 5   # seconds — force transcribe even without a pause
 MIN_UTTERANCE = 0.5 # seconds — don't transcribe tiny fragments
 SILENCE_CHUNKS_TO_SPLIT = 2  # consecutive silent chunks to trigger transcription (0.5 seconds)
 
-
-def find_input_device(name: str) -> int:
-    """Return the index of the first stereo-capable input device matching `name`."""
-    for idx, device in enumerate(sd.query_devices()):
-        if name in device["name"] and device["max_input_channels"] >= 2:
-            return idx
-    raise RuntimeError(f"Could not find '{name}' input device")
-
-
-device_index = find_input_device(DEVICE_NAME)
-print(f"Using audio device: {sd.query_devices(device_index)['name']} (index {device_index})")
 
 # Transcription backend — loaded once at startup
 backend = get_backend(BACKEND, MODEL)
@@ -130,8 +120,16 @@ transcript_file = TRANSCRIPTS_DIR / f"{session_stem}.jsonl"
 audio_file = TRANSCRIPTS_DIR / f"{session_stem}.wav"
 print(f"Transcript auto-saving to: {transcript_file}", flush=True)
 
-# Optional mic record: saved next to the session, never transcribed.
+# Queue to pass recorded audio from capture thread to processing thread
+audio_chunk_queue: queue.Queue[np.ndarray] = queue.Queue()
+
+# The mic is saved next to the session, and only transcribed when it is processed.
 try:
+    system_capture = SystemCapture(
+        DEVICE_NAME, audio_file, SAMPLE_RATE,
+        # Nothing drains the queue in record-only mode.
+        on_chunk=None if RECORD_ONLY else audio_chunk_queue.put,
+    )
     mic_recorder = MicRecorder.from_env(
         os.environ, TRANSCRIPTS_DIR / f"{session_stem}.mic.wav", sample_rate=SAMPLE_RATE
     )
@@ -139,22 +137,14 @@ except ValueError as exc:
     sys.exit(f"translator: {exc}")
 
 session_processor = SessionProcessor(
-    backend, TRANSCRIPTS_DIR, language=LANGUAGE.code,
+    backend, TRANSCRIPTS_DIR, language=LANGUAGE,
     context={"backend": backend.name, "model": MODEL}, active_stem=session_stem,
 )
 
-# Open WAV file for appending audio chunks (48kHz mono 16-bit)
-wav_writer = wave.open(str(audio_file), "wb")
-wav_writer.setnchannels(1)
-wav_writer.setsampwidth(2)  # 16-bit
-wav_writer.setframerate(SAMPLE_RATE)
-wav_lock = threading.Lock()
+session_controls = SessionControls(system_capture, mic_recorder, LANGUAGE)
 
 # Thread-safe queue for broadcasting
 text_queue: queue.Queue[dict] = queue.Queue()
-
-# Queue to pass recorded audio from capture thread to processing thread
-audio_chunk_queue: queue.Queue[np.ndarray] = queue.Queue()
 
 
 def is_silent(audio: np.ndarray) -> bool:
@@ -192,33 +182,6 @@ def load_audio_16k(path: Path) -> np.ndarray:
 
 def extract_text(segments) -> str:
     return " ".join(seg.text for seg in segments if seg.text)
-
-
-def audio_capture_loop():
-    """Record audio using a persistent stream. Small reads for responsive silence detection."""
-    chunk_frames = int(SAMPLE_RATE * CAPTURE_CHUNK)
-    print(f"Audio capture started (device {device_index}, {CAPTURE_CHUNK}s reads)", flush=True)
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                        device=device_index) as stream:
-        while True:
-            try:
-                audio, overflowed = stream.read(chunk_frames)
-                if overflowed:
-                    print("Warning: audio buffer overflowed", flush=True)
-                audio = audio.flatten()
-
-                # Save to WAV
-                pcm = (audio * 32767).astype(np.int16)
-                with wav_lock:
-                    wav_writer.writeframes(pcm.tobytes())
-
-                # Hand off to processing thread, which does not run in record-only mode
-                if not RECORD_ONLY:
-                    audio_chunk_queue.put(audio)
-
-            # A dropped read must not end the capture thread.
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                print(f"Audio capture error: {e}", flush=True)
 
 
 def audio_process_loop():
@@ -291,20 +254,30 @@ def audio_process_loop():
 clients: list[WebSocket] = []
 
 
-async def broadcast_loop():
-    while True:
+def status_message() -> dict:
+    return {"type": "status", "system_silent": system_capture.is_silent}
+
+
+async def broadcast(message: dict):
+    text = json.dumps(message)
+    for ws in list(clients):
         try:
-            entry = text_queue.get_nowait()
-            msg = json.dumps({"type": "transcript", "event": entry})
-            disconnected = []
-            for ws in clients:
-                try:
-                    await ws.send_text(msg)
-                # Any send failure means the socket is gone.
-                except Exception:  # pylint: disable=broad-exception-caught
-                    disconnected.append(ws)
-            for ws in disconnected:
+            await ws.send_text(text)
+        # Any send failure means the socket is gone.
+        except Exception:  # pylint: disable=broad-exception-caught
+            if ws in clients:
                 clients.remove(ws)
+
+
+async def broadcast_loop():
+    last_status = None
+    while True:
+        status = status_message()
+        if status != last_status:
+            await broadcast(status)
+            last_status = status
+        try:
+            await broadcast({"type": "transcript", "event": text_queue.get_nowait()})
         except queue.Empty:
             pass
         await asyncio.sleep(0.1)
@@ -316,6 +289,20 @@ async def index(request: Request):
     if index_file.exists():
         return FileResponse(index_file)
     return templates.TemplateResponse(request=request, name="index.html")
+
+
+@app.get("/settings")
+def get_settings():
+    return session_controls.describe()
+
+
+# Not async: opening a device blocks, and FastAPI runs plain functions in a thread.
+@app.patch("/settings")
+def update_settings(changes: dict):
+    try:
+        return session_controls.update(changes)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 @app.get("/history", response_class=HTMLResponse)
@@ -410,10 +397,13 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     clients.append(ws)
     try:
+        # Later changes are broadcast; a page that has just opened needs the current one.
+        await ws.send_text(json.dumps(status_message()))
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
-        clients.remove(ws)
+        if ws in clients:
+            clients.remove(ws)
 
 
 # --- Captions feature ---
